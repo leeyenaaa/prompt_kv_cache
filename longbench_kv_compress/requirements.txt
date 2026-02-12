@@ -1,0 +1,10 @@
+torch>=2.1.0
+transformers>=4.38.0
+flash-attn>=2.5.0
+datasets>=2.16.0
+accelerate>=0.25.0
+rouge-score>=0.1.2
+fuzzywuzzy>=0.18.0
+python-Levenshtein>=0.21.0
+jieba>=0.42.1
+tqdm>=4.65.0
