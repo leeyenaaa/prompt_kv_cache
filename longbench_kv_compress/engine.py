@@ -48,22 +48,6 @@ class QueryCapturer:
             h.remove()
         self.hooks.clear()
 
-    def compute_question_queries(
-        self,
-        num_heads: int,
-        head_dim: int,
-        rotary_emb: torch.nn.Module,
-        position_ids: torch.Tensor,
-    ) -> Dict[int, torch.Tensor]:
-        queries = {}
-        for idx, raw_q in self.raw_queries.items():
-            bsz, seq_len, _ = raw_q.shape
-            q = raw_q.view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
-            cos, sin = rotary_emb(q, position_ids=position_ids)
-            q = _apply_rotary_pos_emb(q, cos, sin)
-            queries[idx] = q
-        return queries
-
 
 class RawKeyCapturer:
     def __init__(self):
@@ -124,7 +108,7 @@ class ChunkedInferenceEngine:
         attn_impl = self._resolve_attn_implementation()
         self.model = AutoModelForCausalLM.from_pretrained(
             config.model_name,
-            dtype=self.dtype,
+            torch_dtype=self.dtype,
             attn_implementation=attn_impl,
             device_map={"": self.device},
             trust_remote_code=True,
@@ -165,7 +149,9 @@ class ChunkedInferenceEngine:
         for layer_idx in range(len(cache.raw_key_cache)):
             raw_k = cache.raw_key_cache[layer_idx]
             cos, sin = self.rotary_emb(raw_k, position_ids=new_pos_ids)
-            cache.layers[layer_idx].keys = _apply_rotary_pos_emb(raw_k, cos, sin)
+            rotated_k = _apply_rotary_pos_emb(raw_k, cos, sin)
+            _, v = cache._get_kv(layer_idx)
+            cache._set_kv(layer_idx, rotated_k, v)
 
     def _reshape_q(self, raw_queries: Dict[int, torch.Tensor]) -> Dict[int, torch.Tensor]:
         reshaped = {}
@@ -205,6 +191,7 @@ class ChunkedInferenceEngine:
             question_length=prefix_len,
             max_cache_size=self.config.max_cache_size,
             compression_ratio=self.config.compression_ratio,
+            scoring_strategy=self.config.scoring_strategy,
         )
 
         k_capturer = RawKeyCapturer()
@@ -228,8 +215,16 @@ class ChunkedInferenceEngine:
         for layer_idx, raw_k in raw_keys.items():
             bsz, seq_len, _ = raw_k.shape
             k = raw_k.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            cache.set_question_keys(layer_idx, k)
+            cos, sin = self.rotary_emb(k, position_ids=prefix_pos)
+            k_roped = _apply_rotary_pos_emb(k, cos, sin)
+            cache.set_question_keys(layer_idx, k_roped)
 
+        for layer_idx, raw_q in q_capturer.raw_queries.items():
+            bsz, seq_len, _ = raw_q.shape
+            q = raw_q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            cos, sin = self.rotary_emb(q, position_ids=prefix_pos)
+            q_roped = _apply_rotary_pos_emb(q, cos, sin)
+            cache.set_question_queries(layer_idx, q_roped)
         q_capturer.raw_queries.clear()
         current_pos = prefix_len
 
@@ -253,12 +248,29 @@ class ChunkedInferenceEngine:
                 use_cache=True,
             )
 
-            self._store_raw_keys(cache, k_capturer.get_and_clear())
+            raw_chunk_keys = k_capturer.get_and_clear()
+            self._store_raw_keys(cache, raw_chunk_keys)
 
             chunk_queries = self._reshape_q(q_capturer.raw_queries)
             q_capturer.raw_queries.clear()
+
+            # Apply RoPE to chunk queries for scoring
+            for layer_idx in chunk_queries:
+                cos, sin = self.rotary_emb(chunk_queries[layer_idx], position_ids=position_ids)
+                chunk_queries[layer_idx] = _apply_rotary_pos_emb(chunk_queries[layer_idx], cos, sin)
+
+            chunk_keys_reshaped = {}
+            for layer_idx, raw_k in raw_chunk_keys.items():
+                bsz, seq_len, _ = raw_k.shape
+                k = raw_k.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                cos, sin = self.rotary_emb(k, position_ids=position_ids)
+                chunk_keys_reshaped[layer_idx] = _apply_rotary_pos_emb(k, cos, sin)
+
             cache.accumulate_context_scores(
-                chunk_queries, self.num_kv_heads, self.num_heads,
+                chunk_queries=chunk_queries,
+                chunk_keys=chunk_keys_reshaped,
+                num_kv_heads=self.num_kv_heads,
+                num_heads=self.num_heads,
             )
 
             current_pos += chunk_len

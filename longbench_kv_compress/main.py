@@ -104,6 +104,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--dtype", type=str, default=None)
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--scoring-strategy", type=str, default=None,
+                        choices=["topk", "bottomk", "absmax", "reverse", "attn", "attn_forward"])
 
     args = parser.parse_args()
     config = InferenceConfig()
@@ -130,6 +132,8 @@ def main():
         config.dtype = args.dtype
     if args.device:
         config.device = args.device
+    if args.scoring_strategy:
+        config.scoring_strategy = args.scoring_strategy
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -138,6 +142,7 @@ def main():
     print(f"Max cache size:    {config.max_cache_size}")
     print(f"Chunk size:        {config.chunk_size}")
     print(f"Compression ratio: {config.compression_ratio}")
+    print(f"Scoring strategy:  {config.scoring_strategy}")
     print(f"Datasets:          {config.datasets}")
     print(f"Output dir:        {config.output_dir}")
     print()
@@ -188,6 +193,7 @@ def main():
                     "max_cache_size": config.max_cache_size,
                     "chunk_size": config.chunk_size,
                     "compression_ratio": config.compression_ratio,
+                    "scoring_strategy": config.scoring_strategy,
                 },
                 "scores": summary,
                 "overall_avg": avg if numeric_scores else None,

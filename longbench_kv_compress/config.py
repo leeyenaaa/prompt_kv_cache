@@ -10,10 +10,11 @@ class InferenceConfig:
     model_name: str = "meta-llama/Meta-Llama-3-8B-Instruct"
 
     # ── KV Cache ───────────────────────────────────────────────────────
-    max_cache_size: int = 2048       # max tokens retained in KV cache
+    max_cache_size: int = 4096       # max tokens retained in KV cache
     chunk_size: int = 512            # tokens per processing chunk
     compression_ratio: float = 0.5   # fraction of context tokens kept after compression
     #   effective context budget = (max_cache_size - question_length) * compression_ratio
+    scoring_strategy: str = "topk"   # "topk" | "bottomk" | "absmax" | "reverse"
 
     # ── Generation ─────────────────────────────────────────────────────
     max_new_tokens: int = 128
