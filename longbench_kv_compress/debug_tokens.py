@@ -55,7 +55,16 @@ def debug_sample(engine, dataset_name, sample_idx=0):
     for layer_idx, raw_k in raw_keys.items():
         bsz, seq_len, _ = raw_k.shape
         k = raw_k.view(bsz, seq_len, engine.num_kv_heads, engine.head_dim).transpose(1, 2)
-        cache.set_question_keys(layer_idx, k)
+        cos, sin = engine.rotary_emb(k, position_ids=prefix_pos)
+        k_roped = _apply_rotary_pos_emb(k, cos, sin)
+        cache.set_question_keys(layer_idx, k_roped)
+    
+    for layer_idx, raw_q in q_capturer.raw_queries.items():
+        bsz, seq_len, _ = raw_q.shape
+        q = raw_q.view(bsz, seq_len, engine.num_heads, engine.head_dim).transpose(1, 2)
+        cos, sin = engine.rotary_emb(q, position_ids=prefix_pos)
+        q_roped = _apply_rotary_pos_emb(q, cos, sin)
+        cache.set_question_queries(layer_idx, q_roped)
     q_capturer.raw_queries.clear()
     current_pos = prefix_len
 
@@ -75,12 +84,29 @@ def debug_sample(engine, dataset_name, sample_idx=0):
         outputs = engine.model(
             chunk, position_ids=position_ids, past_key_values=cache, use_cache=True,
         )
-        engine._store_raw_keys(cache, k_capturer.get_and_clear())
+        raw_chunk_keys = k_capturer.get_and_clear()
+        engine._store_raw_keys(cache, raw_chunk_keys)
 
         chunk_queries = engine._reshape_q(q_capturer.raw_queries)
         q_capturer.raw_queries.clear()
+
+        # Apply RoPE to chunk queries for scoring
+        for layer_idx in chunk_queries:
+            cos, sin = engine.rotary_emb(chunk_queries[layer_idx], position_ids=position_ids)
+            chunk_queries[layer_idx] = _apply_rotary_pos_emb(chunk_queries[layer_idx], cos, sin)
+
+        chunk_keys_reshaped = {}
+        for layer_idx, raw_k in raw_chunk_keys.items():
+            bsz, seq_len, _ = raw_k.shape
+            k = raw_k.view(bsz, seq_len, engine.num_kv_heads, engine.head_dim).transpose(1, 2)
+            cos, sin = engine.rotary_emb(k, position_ids=position_ids)
+            chunk_keys_reshaped[layer_idx] = _apply_rotary_pos_emb(k, cos, sin)
+
         cache.accumulate_context_scores(
-            chunk_queries, engine.num_kv_heads, engine.num_heads,
+            chunk_queries=chunk_queries,
+            chunk_keys=chunk_keys_reshaped,
+            num_kv_heads=engine.num_kv_heads,
+            num_heads=engine.num_heads,
         )
         current_pos += chunk_len
 
