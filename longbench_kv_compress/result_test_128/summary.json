@@ -1,0 +1,14 @@
+{
+  "config": {
+    "model": "meta-llama/Meta-Llama-3-8B-Instruct",
+    "max_cache_size": 4096,
+    "chunk_size": 512,
+    "compression_ratio": 0.5,
+    "scoring_strategy": "topk",
+    "cache_type": "sink_recent"
+  },
+  "scores": {
+    "qasper": 0.3677
+  },
+  "overall_avg": 0.3677
+}
