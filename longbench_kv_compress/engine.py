@@ -4,7 +4,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.modeling_utils import PreTrainedModel
 
 from config import InferenceConfig
-from kv_cache import QuestionAnchoredCache
+from kv_cache import QuestionAnchoredCache, SinkRecentCache
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -171,6 +171,12 @@ class ChunkedInferenceEngine:
         question_text: str = "",
         max_new_tokens: Optional[int] = None,
     ) -> Tuple[str, dict]:
+        if self.config.cache_type == "sink_recent":
+            return self.generate_sink_recent(
+                question_prefix, context_body, question_suffix,
+                question_text, max_new_tokens,
+            )
+
         max_new_tokens = max_new_tokens or self.config.max_new_tokens
 
         prefix_ids = self.tokenizer(
@@ -303,6 +309,201 @@ class ChunkedInferenceEngine:
         current_pos += suffix_len
 
         # ── Step 4: Autoregressive generation ──
+        k_capturer.remove()
+        cache.enable_compression(False)
+
+        next_logits = outputs.logits[:, -1, :]
+        generated_ids = []
+
+        for _ in range(max_new_tokens):
+            if self.config.temperature > 0:
+                probs = torch.softmax(
+                    next_logits / self.config.temperature, dim=-1,
+                )
+                next_token = torch.multinomial(probs, num_samples=1)
+            else:
+                next_token = next_logits.argmax(dim=-1, keepdim=True)
+
+            if next_token.item() == self.tokenizer.eos_token_id:
+                break
+
+            generated_ids.append(next_token.item())
+
+            position_ids = torch.tensor(
+                [[current_pos]], device=self.device,
+            )
+
+            outputs = self.model(
+                next_token,
+                position_ids=position_ids,
+                past_key_values=cache,
+                use_cache=True,
+            )
+
+            next_logits = outputs.logits[:, -1, :]
+            current_pos += 1
+
+        answer = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        stats = cache.get_compression_stats()
+        stats["total_context_tokens"] = total_ctx_tokens
+        stats["question_tokens"] = prefix_len
+
+        return answer.strip(), stats
+
+    @torch.no_grad()
+    def generate_sink_recent(
+        self,
+        question_prefix: str,
+        context_body: str,
+        question_suffix: str,
+        question_text: str = "",
+        max_new_tokens: Optional[int] = None,
+    ) -> Tuple[str, dict]:
+        max_new_tokens = max_new_tokens or self.config.max_new_tokens
+
+        prefix_ids = self.tokenizer(
+            question_prefix, return_tensors="pt", add_special_tokens=True,
+        ).input_ids.to(self.device)
+
+        context_ids = self.tokenizer(
+            context_body, return_tensors="pt", add_special_tokens=False,
+        ).input_ids.to(self.device)
+
+        suffix_ids = self.tokenizer(
+            question_suffix, return_tensors="pt", add_special_tokens=False,
+        ).input_ids.to(self.device)
+
+        prefix_len = prefix_ids.shape[1]
+
+        cache = SinkRecentCache(
+            max_cache_size=self.config.max_cache_size,
+            compression_ratio=self.config.compression_ratio,
+            scoring_strategy=self.config.scoring_strategy,
+            num_sink_tokens=self.config.num_sink_tokens,
+            recent_window=self.config.recent_window,
+        )
+
+        k_capturer = RawKeyCapturer()
+        k_capturer.register(self.model)
+
+        q_capturer = QueryCapturer()
+        q_capturer.register(self.model)
+
+        # ── Step 1: Encode question (use_cache=False) ──
+        prefix_pos = torch.arange(prefix_len, device=self.device).unsqueeze(0)
+
+        self.model(
+            prefix_ids,
+            position_ids=prefix_pos,
+            use_cache=False,
+        )
+
+        raw_keys = k_capturer.get_and_clear()
+        for layer_idx, raw_k in raw_keys.items():
+            bsz, seq_len, _ = raw_k.shape
+            k = raw_k.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            cos, sin = self.rotary_emb(k, position_ids=prefix_pos)
+            k_roped = _apply_rotary_pos_emb(k, cos, sin)
+            cache.set_question_keys(layer_idx, k_roped)
+
+        for layer_idx, raw_q in q_capturer.raw_queries.items():
+            bsz, seq_len, _ = raw_q.shape
+            q = raw_q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+            cos, sin = self.rotary_emb(q, position_ids=prefix_pos)
+            q_roped = _apply_rotary_pos_emb(q, cos, sin)
+            cache.set_question_queries(layer_idx, q_roped)
+        q_capturer.raw_queries.clear()
+
+        # ── Step 2: Stream context chunks (position 0) ──
+        current_pos = 0
+        total_ctx_tokens = context_ids.shape[1]
+        chunk_size = self.config.chunk_size
+
+        for start in range(0, total_ctx_tokens, chunk_size):
+            end = min(start + chunk_size, total_ctx_tokens)
+            chunk = context_ids[:, start:end]
+            chunk_len = chunk.shape[1]
+
+            position_ids = torch.arange(
+                current_pos, current_pos + chunk_len, device=self.device,
+            ).unsqueeze(0)
+
+            outputs = self.model(
+                chunk,
+                position_ids=position_ids,
+                past_key_values=cache,
+                use_cache=True,
+            )
+
+            raw_chunk_keys = k_capturer.get_and_clear()
+            self._store_raw_keys(cache, raw_chunk_keys)
+
+            chunk_queries = self._reshape_q(q_capturer.raw_queries)
+            q_capturer.raw_queries.clear()
+
+            for layer_idx in chunk_queries:
+                cos, sin = self.rotary_emb(chunk_queries[layer_idx], position_ids=position_ids)
+                chunk_queries[layer_idx] = _apply_rotary_pos_emb(chunk_queries[layer_idx], cos, sin)
+
+            chunk_keys_reshaped = {}
+            for layer_idx, raw_k in raw_chunk_keys.items():
+                bsz, seq_len, _ = raw_k.shape
+                k = raw_k.view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                cos, sin = self.rotary_emb(k, position_ids=position_ids)
+                chunk_keys_reshaped[layer_idx] = _apply_rotary_pos_emb(k, cos, sin)
+
+            cache.accumulate_context_scores(
+                chunk_queries=chunk_queries,
+                chunk_keys=chunk_keys_reshaped,
+                num_kv_heads=self.num_kv_heads,
+                num_heads=self.num_heads,
+            )
+
+            current_pos += chunk_len
+
+            if cache.needs_compression():
+                new_seq_len = cache.compress(
+                    num_kv_heads=self.num_kv_heads,
+                    num_heads=self.num_heads,
+                )
+                if new_seq_len is not None:
+                    self._reapply_rope(cache, new_seq_len)
+                    current_pos = new_seq_len
+
+        q_capturer.remove()
+
+        # ── Step 3: Re-encode question (append to cache) ──
+        question_pos = torch.arange(
+            current_pos, current_pos + prefix_len, device=self.device,
+        ).unsqueeze(0)
+
+        outputs = self.model(
+            prefix_ids,
+            position_ids=question_pos,
+            past_key_values=cache,
+            use_cache=True,
+        )
+
+        self._store_raw_keys(cache, k_capturer.get_and_clear())
+        current_pos += prefix_len
+
+        # ── Step 4: Encode suffix ──
+        suffix_len = suffix_ids.shape[1]
+        suffix_pos = torch.arange(
+            current_pos, current_pos + suffix_len, device=self.device,
+        ).unsqueeze(0)
+
+        outputs = self.model(
+            suffix_ids,
+            position_ids=suffix_pos,
+            past_key_values=cache,
+            use_cache=True,
+        )
+
+        self._store_raw_keys(cache, k_capturer.get_and_clear())
+        current_pos += suffix_len
+
+        # ── Step 5: Autoregressive generation ──
         k_capturer.remove()
         cache.enable_compression(False)
 

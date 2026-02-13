@@ -106,6 +106,10 @@ def main():
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--scoring-strategy", type=str, default=None,
                         choices=["topk", "bottomk", "absmax", "reverse", "attn", "attn_forward"])
+    parser.add_argument("--cache-type", type=str, default=None,
+                        choices=["question_anchored", "sink_recent"])
+    parser.add_argument("--num-sink-tokens", type=int, default=None)
+    parser.add_argument("--recent-window", type=int, default=None)
 
     args = parser.parse_args()
     config = InferenceConfig()
@@ -134,6 +138,12 @@ def main():
         config.device = args.device
     if args.scoring_strategy:
         config.scoring_strategy = args.scoring_strategy
+    if args.cache_type:
+        config.cache_type = args.cache_type
+    if args.num_sink_tokens is not None:
+        config.num_sink_tokens = args.num_sink_tokens
+    if args.recent_window is not None:
+        config.recent_window = args.recent_window
 
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -143,6 +153,7 @@ def main():
     print(f"Chunk size:        {config.chunk_size}")
     print(f"Compression ratio: {config.compression_ratio}")
     print(f"Scoring strategy:  {config.scoring_strategy}")
+    print(f"Cache type:        {config.cache_type}")
     print(f"Datasets:          {config.datasets}")
     print(f"Output dir:        {config.output_dir}")
     print()
@@ -194,6 +205,7 @@ def main():
                     "chunk_size": config.chunk_size,
                     "compression_ratio": config.compression_ratio,
                     "scoring_strategy": config.scoring_strategy,
+                    "cache_type": config.cache_type,
                 },
                 "scores": summary,
                 "overall_avg": avg if numeric_scores else None,

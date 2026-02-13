@@ -328,3 +328,111 @@ class QuestionAnchoredCache(DynamicCache):
             "question_length": self.question_length,
             "max_cache_size": self.max_cache_size,
         }
+
+
+class SinkRecentCache(QuestionAnchoredCache):
+    """Sink + Top-K + Recent KV Cache Compression.
+
+    Question K/V는 cache에 저장하지 않고 별도로 scoring 앵커로만 사용.
+    KV cache에는 context만 저장하며 다음 구조로 압축:
+        [Sink (first N)] + [Top-K by question attention] + [Recent (last M)]
+    """
+
+    def __init__(
+        self,
+        max_cache_size: int,
+        compression_ratio: float = 0.5,
+        scoring_strategy: str = "topk",
+        num_sink_tokens: int = 4,
+        recent_window: int = 256,
+    ):
+        super().__init__(
+            question_length=0,
+            max_cache_size=max_cache_size,
+            compression_ratio=compression_ratio,
+            scoring_strategy=scoring_strategy,
+        )
+        self.num_sink_tokens = num_sink_tokens
+        self.recent_window = recent_window
+
+    def compress(self, num_kv_heads: int, num_heads: int) -> Optional[int]:
+        if not self.needs_compression():
+            return None
+
+        seq_len = self.get_seq_length()
+        num_layers = self._num_layers
+        device = self._get_device()
+
+        sink_end = min(self.num_sink_tokens, seq_len)
+        recent_start = max(seq_len - self.recent_window, sink_end)
+        mid_len = recent_start - sink_end
+
+        if mid_len <= 0:
+            return None
+
+        protected_count = sink_end + (seq_len - recent_start)
+        target_context = int(self.max_cache_size * self.compression_ratio)
+        target_context = max(target_context, protected_count + 1)
+
+        if target_context >= seq_len:
+            return None
+
+        mid_budget = target_context - protected_count
+        mid_budget = max(mid_budget, 0)
+
+        if mid_budget >= mid_len:
+            return None
+
+        if (
+            self.context_importance is not None
+            and self.context_importance.shape[0] == seq_len
+        ):
+            mid_scores = self.context_importance[sink_end:recent_start]
+
+            if self.scoring_strategy in ("topk", "reverse", "attn", "attn_forward"):
+                _, keep_mid = mid_scores.topk(mid_budget)
+            elif self.scoring_strategy == "bottomk":
+                _, keep_mid = mid_scores.topk(mid_budget, largest=False)
+            elif self.scoring_strategy == "absmax":
+                _, keep_mid = mid_scores.abs().topk(mid_budget)
+            else:
+                raise ValueError(f"Unknown scoring_strategy: {self.scoring_strategy}")
+
+            keep_mid = keep_mid.sort().values + sink_end
+        else:
+            keep_mid = torch.arange(
+                recent_start - mid_budget, recent_start, device=device,
+            )
+
+        sink_indices = torch.arange(sink_end, device=device)
+        recent_indices = torch.arange(recent_start, seq_len, device=device)
+        keep_indices = torch.cat([sink_indices, keep_mid, recent_indices])
+
+        for layer_idx in range(num_layers):
+            k, v = self._get_kv(layer_idx)
+            self._set_kv(
+                layer_idx,
+                k[:, :, keep_indices, :],
+                v[:, :, keep_indices, :],
+            )
+
+            if layer_idx < len(self.raw_key_cache):
+                self.raw_key_cache[layer_idx] = (
+                    self.raw_key_cache[layer_idx][:, :, keep_indices, :]
+                )
+
+        if self.context_importance is not None:
+            self.context_importance = self.context_importance[keep_indices]
+
+        self.num_compressions += 1
+        return len(keep_indices)
+
+    def get_compression_stats(self) -> dict:
+        return {
+            "num_compressions": self.num_compressions,
+            "current_cache_length": self.get_seq_length(),
+            "max_cache_size": self.max_cache_size,
+            "num_sink_tokens": self.num_sink_tokens,
+            "recent_window": self.recent_window,
+            "cache_type": "sink_recent",
+        }

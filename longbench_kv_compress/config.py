@@ -16,6 +16,11 @@ class InferenceConfig:
     #   effective context budget = (max_cache_size - question_length) * compression_ratio
     scoring_strategy: str = "topk"   # "topk" | "bottomk" | "absmax" | "reverse"
 
+    # ── Cache Type ─────────────────────────────────────────────────────
+    cache_type: str = "question_anchored"  # "question_anchored" | "sink_recent"
+    num_sink_tokens: int = 4               # sink_recent: attention sink tokens (first N)
+    recent_window: int = 256               # sink_recent: recent tokens protected from eviction
+
     # ── Generation ─────────────────────────────────────────────────────
     max_new_tokens: int = 128
     temperature: float = 0.0         # 0 = greedy
